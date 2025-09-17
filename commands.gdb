@@ -1,4 +1,4 @@
-gdb-multiarch kernel/kernel
+
 # 第一个断点：initcode进程
 break exec
 continue

@@ -32,17 +32,18 @@ index b971308..f40ac6f 100644
  ##  FOR testing lab grading script
 diff --git a/commands.gdb b/commands.gdb
 new file mode 100644
-index 0000000..3a44ba9
+index 0000000..a26a0b0
 --- /dev/null
 +++ b/commands.gdb
-@@ -0,0 +1,13 @@
+@@ -0,0 +1,14 @@
++gdb-multiarch kernel/kernel
 +# 第一个断点：initcode进程
 +break exec
 +continue
 +p cpus[$tp]->proc->name
 +
 +# 第二个断点：init进程  
-+break main
++break *0x80002b2c
 +continue
 +p cpus[$tp]->proc->name
 +
@@ -50,6 +51,245 @@ index 0000000..3a44ba9
 +dashboard history
 +q
 \ No newline at end of file
+diff --git a/commit.patch b/commit.patch
+new file mode 100644
+index 0000000..cd66136
+--- /dev/null
++++ b/commit.patch
+@@ -0,0 +1,233 @@
++diff --git a/Makefile b/Makefile
++index b971308..f40ac6f 100644
++--- a/Makefile
+++++ b/Makefile
++@@ -157,7 +157,9 @@ UPROGS=\
++ 	$U/_grind\
++ 	$U/_wc\
++ 	$U/_zombie\
++-
+++	$U/_sleep\
+++	$U/_pingpong\
+++	$U/_find\
++ 
++ ifeq ($(LAB),syscall)
++ UPROGS += \
++@@ -242,15 +244,8 @@ qemu-gdb: $K/kernel .gdbinit fs.img
++ 	@echo "*** Now run 'gdb' in another window." 1>&2
++ 	$(QEMU) $(QEMUOPTS) -S $(QEMUGDB)
++ 
++-GDBARGS = 
++-GDBARGS += -ex 'set architecture riscv:rv64'
++-GDBARGS += -ex 'target remote 127.0.0.1:$(GDBPORT)'
++-GDBARGS += -ex 'symbol-file kernel/kernel'
++-GDBARGS += -ex 'set riscv use-compressed-breakpoints yes'
++-
++-
++ gdb: 
++-	$(GDB) $(GDBARGS)
+++	$(GDB)
++ 
++ ##
++ ##  FOR testing lab grading script
++diff --git a/commands.gdb b/commands.gdb
++new file mode 100644
++index 0000000..3a44ba9
++--- /dev/null
+++++ b/commands.gdb
++@@ -0,0 +1,13 @@
+++# 第一个断点：initcode进程
+++break exec
+++continue
+++p cpus[$tp]->proc->name
+++
+++# 第二个断点：init进程  
+++break main
+++continue
+++p cpus[$tp]->proc->name
+++
+++# 显示历史记录
+++dashboard history
+++q
++\ No newline at end of file
++diff --git a/user/find.c b/user/find.c
++new file mode 100644
++index 0000000..dbe382c
++--- /dev/null
+++++ b/user/find.c
++@@ -0,0 +1,98 @@
+++#include "kernel/types.h"
+++#include "kernel/stat.h"
+++#include "kernel/fs.h"
+++#include "kernel/fcntl.h"
+++#include "user/user.h"
+++
+++// 从路径中提取文件名
+++char*
+++fmtname(char *path)
+++{
+++  static char buf[DIRSIZ+1];
+++  char *p;
+++
+++  // 找到最后一个斜杠
+++  for(p = path + strlen(path); p >= path && *p != '/'; p--)
+++    ;
+++  p++;
+++
+++  // 返回文件名部分
+++  if(strlen(p) >= DIRSIZ)
+++    return p;
+++    
+++  memmove(buf, p, strlen(p));
+++  memset(buf + strlen(p), 0, DIRSIZ - strlen(p));
+++  return buf;
+++}
+++
+++// 递归查找函数
+++void
+++find(char *path, char *target)
+++{
+++  char buf[512], *p;
+++  int fd;
+++  struct dirent de;
+++  struct stat st;
+++
+++  // 打开路径
+++  if((fd = open(path, 0)) < 0){
+++    fprintf(2, "find: cannot open %s\n", path);
+++    return;
+++  }
+++
+++  // 获取文件状态
+++  if(fstat(fd, &st) < 0){
+++    fprintf(2, "find: cannot stat %s\n", path);
+++    close(fd);
+++    return;
+++  }
+++
+++  // 检查当前文件名是否匹配目标
+++  char *name = fmtname(path);
+++  if(strcmp(name, target) == 0){
+++    printf("%s\n", path);
+++  }
+++
+++  // 如果是目录，递归查找子目录
+++  if(st.type == T_DIR){
+++    // 检查路径长度是否合法
+++    if(strlen(path) + 1 + DIRSIZ + 1 > sizeof(buf)){
+++      printf("find: path too long\n");
+++      close(fd);
+++      return;
+++    }
+++    
+++    strcpy(buf, path);
+++    p = buf + strlen(buf);
+++    *p++ = '/';
+++    
+++    // 读取目录项
+++    while(read(fd, &de, sizeof(de)) == sizeof(de)){
+++      if(de.inum == 0)
+++        continue;
+++      
+++      // 跳过 "." 和 ".." 目录
+++      memmove(p, de.name, DIRSIZ);
+++      p[DIRSIZ] = 0;
+++      if(strcmp(de.name, ".") == 0 || strcmp(de.name, "..") == 0)
+++        continue;
+++      
+++      // 递归查找子目录
+++      find(buf, target);
+++    }
+++  }
+++  
+++  close(fd);
+++}
+++
+++int
+++main(int argc, char *argv[])
+++{
+++  if(argc != 3){
+++    fprintf(2, "Usage: find <path> <name>\n");
+++    exit(1);
+++  }
+++
+++  find(argv[1], argv[2]);
+++  exit(0);
+++}
++\ No newline at end of file
++diff --git a/user/pingpong.c b/user/pingpong.c
++new file mode 100644
++index 0000000..371b60f
++--- /dev/null
+++++ b/user/pingpong.c
++@@ -0,0 +1,49 @@
+++#include "kernel/types.h"
+++#include "user/user.h"
+++
+++int main(){
+++    int f2c[2];//father to child
+++    int c2f[2];//child to father
+++    char buf[1];
+++    int parent_pid, child_pid;
+++    parent_pid = getpid();
+++
+++    //create pipes
+++    pipe(f2c);
+++    pipe(c2f);
+++
+++    int pid = fork();
+++
+++    if (pid==0){
+++        child_pid = getpid();
+++        close(f2c[1]);
+++        close(c2f[0]);//关闭父进程读写端
+++
+++        //从父进程读数据
+++        read(f2c[0],buf,1);
+++        printf("%d: received ping from pid %d\n",child_pid,parent_pid);
+++
+++        //向父进程发送响应
+++        write(c2f[1],"",1);
+++
+++        close(f2c[0]);
+++        close(c2f[1]);
+++        exit(0);
+++    }else{ //父进程
+++        child_pid = pid;
+++        close(f2c[0]);
+++        close(c2f[1]);//关闭子进程读写端
+++
+++        //向子进程发送数据
+++        write(f2c[1],"",1);
+++
+++        //等待子进程响应
+++        read(c2f[0],buf,1);
+++        printf("%d: received pong from pid %d\n",parent_pid,child_pid);
+++
+++        close(f2c[1]);
+++        close(c2f[0]);
+++        wait(0);//等待子进程结束
+++        exit(0);
+++    }
+++}    
++\ No newline at end of file
++diff --git a/user/sleep.c b/user/sleep.c
++new file mode 100644
++index 0000000..5f5cc4c
++--- /dev/null
+++++ b/user/sleep.c
++@@ -0,0 +1,13 @@
+++#include "kernel/types.h"
+++#include "user.h"
+++
+++int main(int argc,char* argv[]){
+++    if(argc != 2){
+++        printf("Sleep needs one argument\n");
+++        exit(-1);
+++    }
+++    int ticks = atoi(argv[1]);
+++    sleep(ticks);
+++    printf("(nothing happens for a little while)\n");
+++    exit(0);
+++}
++\ No newline at end of file
 diff --git a/user/find.c b/user/find.c
 new file mode 100644
 index 0000000..dbe382c
