@@ -330,6 +330,38 @@ void exit(int status) {
   // as anything else.
   acquire(&p->lock);
   struct proc *original_parent = p->parent;
+
+  // 先打印父进程信息
+  if (original_parent){
+    exit_info("proc %d exit, parent pid %d, name %s, state %s\n", 
+           p->pid, 
+           original_parent->pid, 
+           original_parent->name,
+           (original_parent->state == UNUSED) ? "unused" :
+           (original_parent->state == SLEEPING) ? "sleep" :
+           (original_parent->state == RUNNABLE) ? "runble" :
+           (original_parent->state == RUNNING) ? "run" :
+           (original_parent->state == ZOMBIE) ? "zombie" : "???");
+  }
+  
+  // 再打印所有子进程信息
+  int child_count = 0;
+  for (struct proc *child = proc; child < &proc[NPROC]; child++) {
+    if (child->parent == p) {
+      exit_info("proc %d exit, child %d, pid %d, name %s, state %s\n",
+             p->pid,
+             child_count,  // 子进程编号从0开始
+             child->pid,
+             child->name,
+             (child->state == UNUSED) ? "unused" :
+             (child->state == SLEEPING) ? "sleep" :
+             (child->state == RUNNABLE) ? "runble" :
+             (child->state == RUNNING) ? "run" :
+             (child->state == ZOMBIE) ? "zombie" : "???");
+      child_count++;
+    }
+  }
+  
   release(&p->lock);
 
   // we need the parent's lock in order to wake it up from wait().
@@ -356,7 +388,7 @@ void exit(int status) {
 
 // Wait for a child process to exit and return its pid.
 // Return -1 if this process has no children.
-int wait(uint64 addr) {
+int wait(uint64 addr, int flags) {
   struct proc *np;
   int havekids, pid;
   struct proc *p = myproc();
@@ -394,14 +426,17 @@ int wait(uint64 addr) {
       }
     }
 
+    if (flags==1){
+      release(&p->lock);
+      return -1;
+    }else{
+      sleep(p, &p->lock);
+    }
     // No point waiting if we don't have any children.
     if (!havekids || p->killed) {
       release(&p->lock);
       return -1;
     }
-
-    // Wait for a child to exit.
-    sleep(p, &p->lock);  // DOC: wait-sleep
   }
 }
 
