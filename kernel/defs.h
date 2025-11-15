@@ -91,7 +91,9 @@ void            exit(int);
 int             fork(void);
 int             growproc(int);
 pagetable_t     proc_pagetable(struct proc *);
+pagetable_t     proc_kpagetable(struct proc *);  // 新增
 void            proc_freepagetable(pagetable_t, uint64);
+void            proc_freek_pagetable(pagetable_t, uint64);  // 新增
 int             kill(int);
 struct cpu*     mycpu(void);
 struct cpu*     getmycpu(void);
@@ -179,6 +181,13 @@ int             copyout(pagetable_t, uint64, char *, uint64);
 int             copyin(pagetable_t, char *, uint64, uint64);
 int             copyinstr(pagetable_t, char *, uint64, uint64);
 int             test_pagetable();
+void            vmprint(pagetable_t);  // 新增
+void            freewalk(pagetable_t);
+void            freewalk_without_leaf(pagetable_t);  // 新增
+int             sync_pagetable(pagetable_t, pagetable_t);  // 新增
+int             copyin_new(pagetable_t, char *, uint64, uint64);  // 新增
+int             copyinstr_new(pagetable_t, char *, uint64, uint64);  // 新增
+
 
 // plic.c
 void            plicinit(void);

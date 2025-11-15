@@ -21,6 +21,14 @@ static void freeproc(struct proc *p);
 
 extern char trampoline[];  // trampoline.S
 
+extern char etext[];  // kernel.ld sets this to end of kernel code.
+extern pagetable_t kernel_pagetable;
+
+// 新增函数声明
+pagetable_t proc_kpagetable(struct proc *p);
+void proc_freek_pagetable(pagetable_t pagetable, uint64 kstack_va);
+int sync_pagetable(pagetable_t pagetable, pagetable_t kpagetable);
+
 // initialize the proc table at boot time.
 void procinit(void) {
   struct proc *p;
@@ -37,6 +45,7 @@ void procinit(void) {
     uint64 va = KSTACK((int)(p - proc));
     kvmmap(va, (uint64)pa, PGSIZE, PTE_R | PTE_W);
     p->kstack = va;
+    p->kstack_pa = (uint64)pa;  // 保存物理地址
   }
   kvminithart();
 }
@@ -111,6 +120,14 @@ found:
     return 0;
   }
 
+  // 为进程创建内核页表
+  p->k_pagetable = proc_kpagetable(p);
+  if (p->k_pagetable == 0) {
+    freeproc(p);
+    release(&p->lock);
+    return 0;
+  }
+
   // Set up new context to start executing at forkret,
   // which returns to user space.
   memset(&p->context, 0, sizeof(p->context));
@@ -136,6 +153,79 @@ static void freeproc(struct proc *p) {
   p->killed = 0;
   p->xstate = 0;
   p->state = UNUSED;
+}
+
+// 创建进程的内核页表
+pagetable_t proc_kpagetable(struct proc *p) {
+  pagetable_t kp_pagetable;
+
+  kp_pagetable = uvmcreate();
+  if (kp_pagetable == 0) return 0;
+
+  // uart registers
+  if (mappages(kp_pagetable, UART0, PGSIZE, UART0, PTE_R | PTE_W) < 0) goto fail;
+
+  // virtio mmio disk interface
+  if (mappages(kp_pagetable, VIRTIO0, PGSIZE, VIRTIO0, PTE_R | PTE_W) < 0) goto fail;
+
+  // PLIC
+  if (mappages(kp_pagetable, PLIC, 0x400000, PLIC, PTE_R | PTE_W) < 0) goto fail;
+
+  // map kernel text executable and read-only.
+  if (mappages(kp_pagetable, KERNBASE, (uint64)etext - KERNBASE, KERNBASE, PTE_R | PTE_X) < 0) goto fail;
+
+  // map kernel data and the physical RAM we'll make use of.
+  if (mappages(kp_pagetable, (uint64)etext, PHYSTOP - (uint64)etext, (uint64)etext, PTE_R | PTE_W) < 0) goto fail;
+
+  // map the trampoline for trap entry/exit to
+  // the highest virtual address in the kernel.
+  if (mappages(kp_pagetable, TRAMPOLINE, PGSIZE, (uint64)trampoline, PTE_R | PTE_X) < 0) goto fail;
+  
+  // 映射所有进程的内核栈
+  for (struct proc *pp = proc; pp < &proc[NPROC]; pp++) {
+    if (mappages(kp_pagetable, pp->kstack, PGSIZE, pp->kstack_pa, PTE_R | PTE_W) < 0) {
+      goto fail;
+    }
+  }
+  return kp_pagetable;
+
+fail:
+  freewalk_without_leaf(kp_pagetable);
+  return 0;
+}
+
+// 释放进程的内核页表
+void proc_freek_pagetable(pagetable_t pagetable, uint64 kstack_va) {
+  if ((uint64)pagetable == (r_satp() << 12)) {
+    printf("could not free self kernel because it is used now!\n");  
+    w_satp(MAKE_SATP(kernel_pagetable));
+    sfence_vma();
+  }
+  freewalk_without_leaf(pagetable);
+}
+
+// 同步用户页表到内核页表
+int sync_pagetable(pagetable_t pagetable, pagetable_t kpagetable) {
+  uint64 va;
+  for(uint64 i = 0; i < 512; ++i) {
+    if(!(pagetable[i] & PTE_V)) continue;
+    va = (i << 18) << 12;
+    if(va >= PLIC) break;
+    if(!(kpagetable[i] & PTE_V)) {
+      void* p = kalloc();  
+      if(p == 0) return -1;
+      memset(p, 0, PGSIZE);
+      kpagetable[i] = PA2PTE(p) | PTE_V;
+    }
+    pagetable_t sub_p = (pagetable_t)PTE2PA(pagetable[i]);
+    pagetable_t sub_k = (pagetable_t)PTE2PA(kpagetable[i]);
+    for(uint64 j = 0; j < 512; ++j) {
+      va = ((i << 18) | (j << 9)) << 12;
+      if(va >= PLIC) break;
+      sub_k[j] = sub_p[j];
+    }
+  }
+  return 0;
 }
 
 // Create a user page table for a given process,
@@ -193,6 +283,9 @@ void userinit(void) {
   uvminit(p->pagetable, initcode, sizeof(initcode));
   p->sz = PGSIZE;
 
+  // 同步页表
+  sync_pagetable(p->pagetable, p->k_pagetable);
+
   // prepare for the very first "return" from kernel to user.
   p->trapframe->epc = 0;      // user program counter
   p->trapframe->sp = PGSIZE;  // user stack pointer
@@ -213,9 +306,8 @@ int growproc(int n) {
 
   sz = p->sz;
   if (n > 0) {
-    if ((sz = uvmalloc(p->pagetable, sz, sz + n)) == 0) {
-      return -1;
-    }
+    if ((sz = uvmalloc(p->pagetable, sz, sz + n)) == 0) return -1;
+    if (sync_pagetable(p->pagetable, p->k_pagetable) < 0) return -1;
   } else if (n < 0) {
     sz = uvmdealloc(p->pagetable, sz, sz + n);
   }
@@ -242,6 +334,13 @@ int fork(void) {
     return -1;
   }
   np->sz = p->sz;
+
+  // 同步页表
+  if(sync_pagetable(np->pagetable, np->k_pagetable) < 0) {
+    freeproc(np);
+    release(&np->lock);
+    return -1;
+  }
 
   np->parent = p;
 
@@ -430,7 +529,17 @@ void scheduler(void) {
         // before jumping back to us.
         p->state = RUNNING;
         c->proc = p;
+        
+        // 切换到进程的内核页表
+        uint64 satp = MAKE_SATP(p->k_pagetable);
+        w_satp(satp);
+        sfence_vma();
+        
         swtch(&c->context, &p->context);
+        
+        // 切换回全局内核页表
+        w_satp(MAKE_SATP(kernel_pagetable));
+        sfence_vma();
 
         // Process is done running for now.
         // It should have changed its p->state before coming back.

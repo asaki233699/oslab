@@ -6,6 +6,8 @@
 #include "defs.h"
 #include "fs.h"
 
+#define SSTATUS_SUM 1L << 18
+
 /*
  * the kernel's page table.
  */
@@ -315,61 +317,24 @@ int copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len) {
 // Copy from user to kernel.
 // Copy len bytes to dst from virtual address srcva in a given page table.
 // Return 0 on success, -1 on error.
+// 修改现有copyin函数
 int copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
-  uint64 n, va0, pa0;
-
-  while (len > 0) {
-    va0 = PGROUNDDOWN(srcva);
-    pa0 = walkaddr(pagetable, va0);
-    if (pa0 == 0) return -1;
-    n = PGSIZE - (srcva - va0);
-    if (n > len) n = len;
-    memmove(dst, (void *)(pa0 + (srcva - va0)), n);
-
-    len -= n;
-    dst += n;
-    srcva = va0 + PGSIZE;
-  }
-  return 0;
+  w_sstatus(r_sstatus() | SSTATUS_SUM);
+  int ret = copyin_new(pagetable, dst, srcva, len);
+  w_sstatus(r_sstatus() & ~SSTATUS_SUM);
+  return ret;
 }
 
 // Copy a null-terminated string from user to kernel.
 // Copy bytes to dst from virtual address srcva in a given page table,
 // until a '\0', or max.
 // Return 0 on success, -1 on error.
+// 修改现有copyinstr函数
 int copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max) {
-  uint64 n, va0, pa0;
-  int got_null = 0;
-
-  while (got_null == 0 && max > 0) {
-    va0 = PGROUNDDOWN(srcva);
-    pa0 = walkaddr(pagetable, va0);
-    if (pa0 == 0) return -1;
-    n = PGSIZE - (srcva - va0);
-    if (n > max) n = max;
-
-    char *p = (char *)(pa0 + (srcva - va0));
-    while (n > 0) {
-      if (*p == '\0') {
-        *dst = '\0';
-        got_null = 1;
-        break;
-      } else {
-        *dst = *p;
-      }
-      --n;
-      --max;
-      p++;
-      dst++;
-    }
-
-    srcva = va0 + PGSIZE;
-  }
-  if (got_null) {
-    return 0;
-  } else {
-    return -1;
-  }
+  w_sstatus(r_sstatus() | SSTATUS_SUM);
+  int ret = copyinstr_new(pagetable, dst, srcva, max);
+  w_sstatus(r_sstatus() & ~SSTATUS_SUM);
+  return ret;
 }
 
 // check if use global kpgtbl or not
@@ -378,4 +343,69 @@ int test_pagetable() {
   uint64 gsatp = MAKE_SATP(kernel_pagetable);
   printf("test_pagetable: %d\n", satp != gsatp);
   return satp != gsatp;
+}
+
+// 新增：打印页表函数
+// Helper function to recursively print page table
+void vmprint_helper(pagetable_t pagetable, int level, uint64 va) {
+  // there are 2^9 = 512 PTEs in a page table.
+  for (int i = 0; i < 512; i++) {
+    pte_t pte = pagetable[i];
+    if (pte & PTE_V) {
+      // Print indentation
+      for (int j = 0; j <= level; j++) {
+        printf("||");
+      }
+      
+      // Check if this PTE points to a lower-level page table
+      if ((pte & (PTE_R | PTE_W | PTE_X)) == 0) {
+        // Non-leaf node: print pa and flags
+        uint64 pa = PTE2PA(pte);
+        printf("idx: %d: pa: %p, flags: ----\n", i, pa);
+        
+        // Recurse into lower level
+        uint64 child_va = va | ((uint64)i << (12 + 9 * (2 - level)));
+        vmprint_helper((pagetable_t)pa, level + 1, child_va);
+      } else {
+        // Leaf node: print va, pa and flags
+        uint64 pa = PTE2PA(pte);
+        uint64 leaf_va = va | ((uint64)i << (12 + 9 * (2 - level)));
+        
+        // Print flags
+        char flags[5] = "----";
+        if (pte & PTE_R) flags[0] = 'r';
+        if (pte & PTE_W) flags[1] = 'w';
+        if (pte & PTE_X) flags[2] = 'x';
+        if (pte & PTE_U) flags[3] = 'u';
+        
+        printf("idx: %d: va: %p -> pa: %p, flags: %s\n", i, leaf_va, pa, flags);
+      }
+    }
+  }
+}
+
+// Print page table structure
+void vmprint(pagetable_t pgtbl) {
+  printf("page table %p\n", pgtbl);
+  vmprint_helper(pgtbl, 0, 0);
+}
+
+// 新增：释放内核页表但不释放物理页
+void freewalk_without_leaf(pagetable_t kpagetable) {
+  int free_num = 0;
+  for(uint64 i = 0; i < 512; ++i) {
+    pte_t pte = kpagetable[i];
+    if(!(pte & PTE_V)) continue;
+    pagetable_t sub_page = (pagetable_t)PTE2PA(pte);
+    for(uint64 j = 0; j < 512; ++j) {
+      if(!(sub_page[j] & PTE_V)) continue;
+      uint64 va = ((i << 18) | (j << 9)) << 12;
+      if(va >= PLIC) {
+        kfree((void*)PTE2PA(sub_page[j]));
+        ++free_num;
+      }
+    }
+    kfree((void*)sub_page), ++free_num;
+  }
+  kfree((void*)kpagetable), ++free_num;
 }
